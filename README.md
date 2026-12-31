@@ -1,7 +1,7 @@
 # `bcrypt` — Pure Blood Zero-Alloc OpenBSD Blowfish / Eksblowfish Password Hashing Library
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bcrypt@v0.1.0 --name bcrypt` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bcrypt@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Clean-room, zero-allocation **OpenBSD Blowfish / Eksblowfish `bcrypt`** (`$2b$`, `$2a$`, `$2y$`, `$2x$`)
@@ -143,6 +143,27 @@ let res: Result<bcrypt.HashParts, bcrypt.BcryptError> =
 - Blowfish's 4 KiB S-box lookups are inherently data-dependent in memory access; this is an
   intrinsic property of the Blowfish / bcrypt specification itself. Final digest comparison in
   `verify` / `verify_bytes` is constant-time via `std.crypto.ct_eq_fixed`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bcrypt` 0.19.3 using identical fixtures, identical FNV-1a 64-bit output checksums (`14656271700978143784`), ABBA interleaving, and `5×` liveness gates. Full harness and all 330 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 307-bcrypt Benchmark Workload (OpenBSD Blowfish / Eksblowfish `bcrypt` Hash & Verify)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 16.450 ms/call | 19.349 ms/call | **Blood 1.18× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1664 KiB | 1924 KiB | -14% |
+| **Native ELF binary** (stripped release) | 165.0 KiB | 320.6 KiB | -49% |
+| **Release build time** (cold) | 1.4s | 3.3s | 2.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 19.423 ms/call | 22.069 ms/call | **Blood 1.14× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 23.8 KiB / **10.9 KiB** | 52.2 KiB / 23.5 KiB | -53% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 16.6 KiB / **9.3 KiB** | 46.6 KiB / 23.5 KiB | -60% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=22 executed=22 passed=22 failed=0 skipped=0 refused=0` (0.64s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.18× faster natively** (`16.450 ms` vs `19.349 ms`) and **Blood is 1.14× faster in WASM32** (-60% `Oz` gz), with `0 unsafe`, `caps: []`, -49% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
