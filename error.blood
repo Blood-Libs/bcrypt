@@ -1,0 +1,134 @@
+/// Specification constants, MCF `Version` variants, and zero-allocation error taxonomy
+/// (`BcryptError`, `InvalidHashKind`) for `bcrypt`.
+namespace bcrypt
+
+// ---------------------------------------------------------------------------
+// Bcrypt Specification Constants
+// ---------------------------------------------------------------------------
+
+/// Minimum allowed bcrypt logarithmic cost factor (`2^4 = 16` key-expansion rounds).
+pub const MIN_COST: u32 = 4u32
+
+/// Maximum allowed bcrypt logarithmic cost factor (`2^31` key-expansion rounds).
+pub const MAX_COST: u32 = 31u32
+
+/// Default recommended bcrypt cost factor (`12`, matching `bcrypt 0.19.3`).
+pub const DEFAULT_COST: u32 = 12u32
+
+/// Maximum password byte length processed by Eksblowfish (`72` bytes, including NUL terminator
+/// when shorter than 72 bytes).
+pub const MAX_PASSWORD_LEN: u64 = 72u64
+
+/// Raw salt length in bytes (`128` bits).
+pub const SALT_SIZE: u64 = 16u64
+
+/// Encoded bcrypt Base64 salt length in ASCII bytes (`22` characters).
+pub const SALT_BASE64_LEN: u64 = 22u64
+
+/// Raw stored bcrypt digest length in bytes (`23` bytes, truncated from 24-byte ciphertext).
+pub const HASH_SIZE: u64 = 23u64
+
+/// Encoded bcrypt Base64 digest length in ASCII bytes (`31` characters).
+pub const HASH_BASE64_LEN: u64 = 31u64
+
+/// Full raw Eksblowfish ciphertext output length in bytes (`24` bytes = 3 x 64-bit blocks).
+pub const RAW_OUTPUT_SIZE: u64 = 24u64
+
+/// Fixed ASCII length of a formatted bcrypt Modular Crypt Format (MCF) string (`$2b$12$...`).
+pub const MCF_HASH_LEN: u64 = 60u64
+
+// ---------------------------------------------------------------------------
+// Bcrypt MCF Version
+// ---------------------------------------------------------------------------
+
+/// Bcrypt Modular Crypt Format (MCF) version prefix (`$2a$`, `$2b$`, `$2x$`, `$2y$`).
+@derive(Copy, Eq, Hash)
+pub enum Version {
+    /// Original OpenBSD bcrypt prefix (`2a`).
+    TwoA,
+    /// Current OpenBSD / canonical bcrypt prefix (`2b`, default in `bcrypt 0.19.3`).
+    TwoB,
+    /// Crypt_Blowfish legacy bug-compatibility prefix (`2x`).
+    TwoX,
+    /// Crypt_Blowfish fixed prefix (`2y`).
+    TwoY,
+}
+
+/// Returns the 2-character ASCII prefix string (`"2a"`, `"2b"`, `"2x"`, or `"2y"`).
+pub fn Version.as_str(v: Version) -> view str {
+    match v {
+        .TwoA => "2a",
+        .TwoB => "2b",
+        .TwoX => "2x",
+        .TwoY => "2y",
+    }
+}
+
+/// Returns the two ASCII bytes representing this version (`['2', 'a'|'b'|'x'|'y']`).
+pub fn Version.as_bytes(v: Version) -> [u8; 2] {
+    match v {
+        .TwoA => [0x32u8, 0x61u8],
+        .TwoB => [0x32u8, 0x62u8],
+        .TwoX => [0x32u8, 0x78u8],
+        .TwoY => [0x32u8, 0x79u8],
+    }
+}
+
+/// Parses a 2-byte version tag (`"2a"`, `"2b"`, `"2x"`, `"2y"`).
+pub fn Version.from_bytes(tag: [u8]) -> Version fails { BcryptError } {
+    if tag.len() != 2u64 || tag[0u64] != 0x32u8 {
+        fail .InvalidHash { kind: .Prefix }
+    }
+    match tag[1u64] {
+        0x61u8 => .TwoA,
+        0x62u8 => .TwoB,
+        0x78u8 => .TwoX,
+        0x79u8 => .TwoY,
+        _ => fail .InvalidHash { kind: .Prefix },
+    }
+}
+
+impl std.Show for Version {
+    fn show(v: Self, mut s: str) {
+        s.push(v.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Error Taxonomy
+// ---------------------------------------------------------------------------
+
+/// Specific structural reason why an MCF hash string or bcrypt Base64 field was rejected.
+@derive(Copy, Eq, Hash, Show)
+pub enum InvalidHashKind {
+    /// Input was not exactly 60 bytes or Base64 input length was invalid.
+    Length,
+    /// Input contained a non-ASCII byte (prevents UTF-8 boundary slicing traps).
+    NonAscii,
+    /// Missing `$` separator at byte positions `0`, `3`, or `6`.
+    Delimiter,
+    /// Unknown version tag (expected `2a`, `2b`, `2x`, or `2y`).
+    Prefix,
+    /// Cost field was not two ASCII decimal digits.
+    Cost,
+    /// Salt field was not valid canonical bcrypt Base64 (invalid character or non-zero tail bits).
+    SaltBase64,
+    /// Digest field was not valid canonical bcrypt Base64 (invalid character or non-zero tail bits).
+    HashBase64,
+}
+
+/// Errors returned by bcrypt hashing, parsing, encoding, and verification operations.
+@derive(Copy, Eq, Hash, Show)
+pub enum BcryptError {
+    /// Logarithmic cost factor outside `MIN_COST..=MAX_COST` (`4..=31`, or `> 31` for raw `bcrypt`).
+    CostNotAllowed { cost: u32 },
+    /// Malformed Modular Crypt Format (MCF) hash string or invalid bcrypt Base64 payload.
+    InvalidHash { kind: InvalidHashKind },
+    /// Password exceeded 71 bytes in a `non_truncating_*` operation (`len` includes the NUL byte,
+    /// matching `bcrypt 0.19.3`'s `BcryptError::Truncation(password.len() + 1)`).
+    Truncation { len: u64 },
+    /// Raw `bcrypt_raw` / `bcrypt` called with an empty password or `> 72` bytes.
+    InvalidPasswordLength { len: u64 },
+    /// Caller-supplied output buffer is smaller than required.
+    BufferTooSmall { needed: u64, got: u64 },
+}

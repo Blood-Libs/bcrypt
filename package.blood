@@ -1,0 +1,21 @@
+/// Pure Blood zero-allocation OpenBSD Blowfish / Eksblowfish `bcrypt` (`$2b$`/`$2a$`/`$2y$`/`$2x$`)
+/// password hashing and verification library with full semantic parity against `bcrypt 0.19.3`:
+/// - Core OpenBSD Eksblowfish engine (`tables.blood`, `blowfish.blood`): exact digits-of-pi
+///   P-array (18 x `u32`) and four S-boxes (4 x 256 x `u32`), unrolled 16-round Feistel
+///   `encrypt_block`, pre-expanded cyclic key & salt schedules, register-pinned P-array S-box
+///   rekeying, and `volatile_zero` scrubbing of sensitive intermediates.
+/// - OpenBSD bcrypt Base64 codec (`base64.blood`): strict canonical no-pad encoder/decoder over
+///   `./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789` rejecting non-zero
+///   trailing bits (`base64 0.23` `NO_PAD` parity) with zero heap allocations.
+/// - Complete `bcrypt 0.19.3` API (`error.blood`, `bcrypt.blood`): `Version` (`TwoA`, `TwoB`,
+///   `TwoX`, `TwoY`), `HashParts`, `hash_with_salt`, `hash_with_salt_bytes`, `hash_with_salt_into`,
+///   `non_truncating_*`, `verify`, `verify_bytes`, `non_truncating_verify`, `bcrypt`, `bcrypt_raw`,
+///   and constant-time 23-byte digest comparison (`std.crypto.ct_eq_fixed`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "bcrypt"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

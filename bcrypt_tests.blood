@@ -1,0 +1,453 @@
+/// Comprehensive unit tests for `bcrypt` covering all official OpenBSD / Crypt_Blowfish /
+/// jBCrypt / Openwall / Go / Python / Node and upstream `bcrypt 0.19.3` test vectors,
+/// 72-byte truncation & NUL-byte rules, all four MCF prefixes (`2a`/`2b`/`2x`/`2y`),
+/// malformed hash rejection (including regression #62 multi-byte UTF-8), canonical bcrypt
+/// Base64 trailing-bit enforcement, and constant-time mismatch verification.
+///
+/// Costs are kept in `4..=6` so the full suite runs in seconds under `blood test --engine vm`.
+namespace bcrypt
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    let n: u64 = a.len()
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// 1. Raw Eksblowfish Vectors (upstream `src/bcrypt.rs` / jBCrypt)
+// ---------------------------------------------------------------------------
+
+test "raw_bcrypt_openbsd_jbcrypt_vectors" {
+    // $2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s. (pw = b"\0", cost = 6)
+    let pw1: [u8; 1] = [0x00u8]
+    let salt1: [u8; 16] = [
+        0x14u8, 0x4bu8, 0x3du8, 0x69u8, 0x1au8, 0x7bu8, 0x4eu8, 0xcfu8,
+        0x39u8, 0xcfu8, 0x73u8, 0x5cu8, 0x7fu8, 0xa7u8, 0xa7u8, 0x9cu8,
+    ]
+    let exp1: [u8; 23] = [
+        0x55u8, 0x7eu8, 0x94u8, 0xf3u8, 0x4bu8, 0xf2u8, 0x86u8, 0xe8u8,
+        0x71u8, 0x9au8, 0x26u8, 0xbeu8, 0x94u8, 0xacu8, 0x1eu8, 0x16u8,
+        0xd9u8, 0x5eu8, 0xf9u8, 0xf8u8, 0x19u8, 0xdeu8, 0xe0u8,
+    ]
+    let got1: [u8; 24] = bcrypt(6u32, salt1, pw1)?
+    assert bytes_eq(got1[0u64..23u64], exp1)
+
+    // $2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe (pw = b"a\0", cost = 6)
+    let pw2: [u8; 2] = [0x61u8, 0x00u8]
+    let salt2: [u8; 16] = [
+        0xa3u8, 0x61u8, 0x2du8, 0x8cu8, 0x9au8, 0x37u8, 0xdau8, 0xc2u8,
+        0xf9u8, 0x9du8, 0x94u8, 0xdau8, 0x03u8, 0xbdu8, 0x45u8, 0x21u8,
+    ]
+    let exp2: [u8; 23] = [
+        0xe6u8, 0xd5u8, 0x38u8, 0x31u8, 0xf8u8, 0x20u8, 0x60u8, 0xdcu8,
+        0x08u8, 0xa2u8, 0xe8u8, 0x48u8, 0x9cu8, 0xe8u8, 0x50u8, 0xceu8,
+        0x48u8, 0xfbu8, 0xf9u8, 0x76u8, 0x97u8, 0x87u8, 0x38u8,
+    ]
+    let got2: [u8; 24] = [0u8; 24]
+    bcrypt_raw(6u32, salt2, pw2, mut got2)?
+    assert bytes_eq(got2[0u64..23u64], exp2)
+
+    // Invalid raw bcrypt arguments
+    let empty: [u8; 0] = []
+    assert (try bcrypt(4u32, salt1, empty)) == .Err(.InvalidPasswordLength { len: 0u64 })
+    let too_long: [u8; 73] = [0x41u8; 73]
+    assert (try bcrypt(4u32, salt1, too_long)) == .Err(.InvalidPasswordLength { len: 73u64 })
+    assert (try bcrypt(32u32, salt1, pw1)) == .Err(.CostNotAllowed { cost: 32u32 })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Official OpenBSD / jBCrypt / Crypt_Blowfish / Openwall MCF Vectors
+// ---------------------------------------------------------------------------
+
+test "openbsd_jbcrypt_mcf_vectors_empty_a_abc" {
+    assert verify("", r"$2a$06$DCq7YPn5Rq63x1Lad4cll.TV4S6ytwfsfvkgY8jIucDrjc8deX1s.")?
+    assert verify("a", r"$2a$06$m0CrhHm10qJ3lXRY.5zDGO3rS2KdeeWLuGmsfGlMfOxih58VYVfxe")?
+    assert verify("abc", r"$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i")?
+}
+
+test "openbsd_jbcrypt_mcf_vectors_alpha_and_symbols" {
+    assert verify(
+        "abcdefghijklmnopqrstuvwxyz",
+        r"$2a$06$.rCVZVOThsIa97pEDOxvGuRRgzG64bvtJ0938xuqzv18d3ZpQhstC",
+    )?
+    assert verify(
+        r"~!@#$%^&*()      ~!@#$%^&*()PNBFRD",
+        r"$2a$06$fPIsBO8qRqkjj273rfaOI.HtSV9jLDpTbZn782DC6/t7qT67P6FfO",
+    )?
+    assert !(verify("ab", r"$2a$06$If6bvum7DFjUnE9p2uDeDu0YHzrHM6tf.iqN8.yx.jNN1ILEf7h0i")?)
+}
+
+test "openwall_crypt_blowfish_vectors_cost_5_basic" {
+    assert verify("U*U", r"$2a$05$CCCCCCCCCCCCCCCCCCCCC.E5YPO9kmyuRGyh0XouQYb4YMJKvyOeW")?
+    assert verify("U*U*", r"$2a$05$CCCCCCCCCCCCCCCCCCCCC.VGOzA784oUp/Z0DY336zx7pLYAy0lwK")?
+    assert verify("U*U*U", r"$2a$05$XXXXXXXXXXXXXXXXXXXXXOAcXxm9kjPGEMsLznoKqmqw7tc8WCx4a")?
+    assert verify("", r"$2a$05$CCCCCCCCCCCCCCCCCCCCC.7uG0VCzI2bS7j6ymqJi9CdcdxiRTWNy")?
+}
+
+test "openwall_crypt_blowfish_vectors_cost_5_highbit_and_72byte" {
+    // High-bit (unsigned byte) password vectors from Openwall crypt_blowfish
+    let bin_ff_a3: [u8; 3] = [0xffu8, 0xffu8, 0xa3u8]
+    assert verify(bin_ff_a3, r"$2a$05$/OK.fbVrR/bpIqNJ5ianF.CE5elHaaO4EbggVDjb8P19RukzXSM3e")?
+
+    let bin_a3: [u8; 1] = [0xa3u8]
+    assert verify(bin_a3, r"$2a$05$/OK.fbVrR/bpIqNJ5ianF.Sa7shbm4.OzKpvFnX1pQLmQW96oUlCq")?
+    assert verify(bin_a3, r"$2y$05$/OK.fbVrR/bpIqNJ5ianF.Sa7shbm4.OzKpvFnX1pQLmQW96oUlCq")?
+
+    // 72-byte exact & >72-byte truncation Openwall vector
+    let p72: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let p_over: str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789chars after 72 are ignored"
+    assert verify(p72, r"$2b$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui")?
+    assert verify(p_over, r"$2b$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui")?
+    assert verify(p_over, r"$2a$05$abcdefghijklmnopqrstuu5s2v8.iXieOjg/.AySBTTZIIVFJeBui")?
+}
+
+test "utf8_multibyte_pi_password_vector" {
+    // UTF-8 "ππππππππ" (0xcf 0x80 repeated 8 times = 16 bytes)
+    let pi_utf8: str = "ππππππππ"
+    let pi_bytes: [u8; 16] = [
+        0xcfu8, 0x80u8, 0xcfu8, 0x80u8, 0xcfu8, 0x80u8, 0xcfu8, 0x80u8,
+        0xcfu8, 0x80u8, 0xcfu8, 0x80u8, 0xcfu8, 0x80u8, 0xcfu8, 0x80u8,
+    ]
+    assert bytes_eq(pi_utf8, pi_bytes)
+    let expected: str = r"$2b$05$abcdefghijklmnopqrstuu.eCFUK0MUu4OFSdZDn03Lmvv6e3Gx7K"
+    assert verify(pi_utf8, expected)?
+    assert verify(pi_bytes, expected)?
+    assert !(verify("πππππππ", expected)?)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Upstream `bcrypt 0.19.3` Cross-Language & API Vectors
+// ---------------------------------------------------------------------------
+
+test "upstream_cross_language_vectors_online_python_node_go" {
+    // Online tool
+    assert verify("password", r"$2a$04$UuTkLRZZ6QofpDOlMz32MuuxEHA43WOemOYHPz6.SjsVsyO1tDU96")?
+    // Python pyca/bcrypt
+    assert verify(
+        "correctbatteryhorsestapler",
+        r"$2b$04$EGdrhbKUv8Oc9vGiXX0HQOxSg445d458Muh7DAHskb6QbtCvdxcie",
+    )?
+    assert !(verify("wrong", r"$2b$04$EGdrhbKUv8Oc9vGiXX0HQOxSg445d458Muh7DAHskb6QbtCvdxcie")?)
+    // Node.js bcrypt
+    assert verify(
+        "correctbatteryhorsestapler",
+        r"$2a$04$n4Uy0eSnMfvnESYL.bLwuuj0U/ETSsoTpRT9GVk5bektyVVa5xnIi",
+    )?
+    // Go golang.org/x/crypto/bcrypt (binary input containing an embedded 0x00 byte)
+    let go_binary: [u8; 32] = [
+        29u8, 225u8, 195u8, 167u8, 223u8, 236u8, 85u8, 195u8,
+        114u8, 227u8, 7u8, 0u8, 209u8, 239u8, 189u8, 24u8,
+        51u8, 105u8, 124u8, 168u8, 151u8, 75u8, 144u8, 64u8,
+        198u8, 197u8, 196u8, 4u8, 241u8, 97u8, 110u8, 135u8,
+    ]
+    assert verify(go_binary, r"$2a$04$tjARW6ZON3PhrAIRW2LG/u9aDw5eFdstYLR8nFCNaOQmsH9XD23w.")?
+    // Truncated Go hash fails cleanly without trapping
+    assert (try verify(go_binary, r"$2a$04$tjARW6ZON3PhrAIRW2LG/u9a.")).is_err()
+}
+
+test "upstream_hash_with_fixed_salt_and_bytes" {
+    let salt: [u8; 16] = [
+        38u8, 113u8, 212u8, 141u8, 108u8, 213u8, 195u8, 166u8,
+        201u8, 38u8, 20u8, 13u8, 47u8, 40u8, 104u8, 18u8,
+    ]
+    let expected: str = r"$2b$05$HlFShUxTu4ZHHfOLJwfmCeDj/kuKFKboanXtDJXxCC7aIPTUgxNDe"
+    let parts: HashParts = hash_with_salt("My S3cre7 P@55w0rd!", 5u32, salt)?
+    assert parts.to_string() == expected
+    assert parts.get_version() == .TwoB
+    assert parts.get_cost() == 5u32
+    assert parts.get_salt() == "HlFShUxTu4ZHHfOLJwfmCe"
+    assert parts.get_hash() == "Dj/kuKFKboanXtDJXxCC7aIPTUgxNDe"
+    assert bytes_eq(parts.get_salt_raw(), salt)
+
+    // hash_with_salt_bytes matches byte-for-byte
+    let as_bytes: [u8; 60] = hash_with_salt_bytes("My S3cre7 P@55w0rd!", 5u32, salt)?
+    assert bytes_eq(as_bytes, expected)
+    assert verify_bytes("My S3cre7 P@55w0rd!", as_bytes)?
+    assert !(verify_bytes("My S3cre7 P@55w0rd?", as_bytes)?)
+
+    // Buffer too small
+    let small: [u8; 59] = [0u8; 59]
+    assert (try hash_with_salt_into("My S3cre7 P@55w0rd!", 5u32, salt, .TwoB, mut small))
+        == .Err(.BufferTooSmall { needed: 60u64, got: 59u64 })
+}
+
+test "hash_with_salt_into_all_four_versions" {
+    let salt: [u8; 16] = [
+        38u8, 113u8, 212u8, 141u8, 108u8, 213u8, 195u8, 166u8,
+        201u8, 38u8, 20u8, 13u8, 47u8, 40u8, 104u8, 18u8,
+    ]
+    let out: [u8; 60] = [0u8; 60]
+
+    assert hash_with_salt_into("My S3cre7 P@55w0rd!", 4u32, salt, .TwoA, mut out)? == 60u64
+    assert out[0u64] == 0x24u8 && out[1u64] == 0x32u8 && out[2u64] == 0x61u8
+    assert verify_bytes("My S3cre7 P@55w0rd!", out)?
+
+    assert hash_with_salt_into("My S3cre7 P@55w0rd!", 4u32, salt, .TwoB, mut out)? == 60u64
+    assert out[1u64] == 0x32u8 && out[2u64] == 0x62u8
+    assert verify_bytes("My S3cre7 P@55w0rd!", out)?
+
+    assert hash_with_salt_into("My S3cre7 P@55w0rd!", 4u32, salt, .TwoX, mut out)? == 60u64
+    assert out[1u64] == 0x32u8 && out[2u64] == 0x78u8
+    assert verify_bytes("My S3cre7 P@55w0rd!", out)?
+
+    assert hash_with_salt_into("My S3cre7 P@55w0rd!", 4u32, salt, .TwoY, mut out)? == 60u64
+    assert out[1u64] == 0x32u8 && out[2u64] == 0x79u8
+    assert verify_bytes("My S3cre7 P@55w0rd!", out)?
+}
+
+test "hash_parts_parse_format_and_all_versions" {
+    let h: str = r"$2y$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    let parsed: HashParts = HashParts.from_str(h)?
+    assert parsed.get_version() == .TwoY
+    assert parsed.get_cost() == 12u32
+    assert parsed.get_salt() == "L6Bc/AlTQHyd9liGgGEZyO"
+    assert parsed.get_hash() == "FLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    assert encode_salt(parsed.get_salt_raw()) == "L6Bc/AlTQHyd9liGgGEZyO"
+    assert encode_hash(parsed.get_hash_raw()) == "FLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    assert parsed.format_for_version(.TwoY) == h
+    assert parsed.to_string() == h
+    assert std.text.show(parsed) == h
+
+    assert parsed.format_for_version(.TwoA) == r"$2a$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    assert parsed.format_for_version(.TwoB) == r"$2b$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+    assert parsed.format_for_version(.TwoX) == r"$2x$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"
+
+    let out: [u8; 60] = [0u8; 60]
+    assert parsed.write_for_version(.TwoY, mut out)? == 60u64
+    assert bytes_eq(out, h)
+    assert bytes_eq(parsed.to_bytes(), r"$2b$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u")
+    assert bytes_eq(parsed.to_bytes_for_version(.TwoX), r"$2x$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u")
+
+    // split_hash & split_hash_bytes aliases + constant-time Eq
+    let via_split: HashParts = split_hash(h)?
+    let via_bytes: HashParts = split_hash_bytes(h)?
+    assert via_split == parsed
+    assert via_bytes == parsed
+
+    // Version Display
+    assert std.text.show(Version.TwoA) == "2a"
+    assert std.text.show(Version.TwoB) == "2b"
+    assert std.text.show(Version.TwoX) == "2x"
+    assert std.text.show(Version.TwoY) == "2y"
+}
+
+// ---------------------------------------------------------------------------
+// 4. 72-Byte Truncation, `non_truncating_*`, and NUL Byte Semantics
+// ---------------------------------------------------------------------------
+
+test "long_passwords_truncate_and_non_truncating_enforces_71_byte_limit" {
+    let x100: [u8; 100] = [0x78u8; 100]
+    let x72: [u8; 72] = [0x78u8; 72]
+    let x71: [u8; 71] = [0x78u8; 71]
+    let hash_x100: str = r"$2a$05$......................YgIDy4hFBdVlc/6LHnD9mX488r9cLd2"
+
+    assert verify(x100, hash_x100)?
+    assert verify(x72, hash_x100)?
+    assert !(verify(x71, hash_x100)?)
+
+    let zero_salt: [u8; 16] = [0u8; 16]
+    // 71 bytes (+ NUL = 72) is allowed by non_truncating_*
+    let ok71: HashParts = non_truncating_hash_with_salt(x71, 4u32, zero_salt)?
+    assert non_truncating_verify(x71, ok71.to_string())?
+    let ok71_bytes: [u8; 60] = non_truncating_hash_with_salt_bytes(x71, 4u32, zero_salt)?
+    assert non_truncating_verify_bytes(x71, ok71_bytes)?
+
+    // 72 bytes (+ NUL = 73) triggers BcryptError.Truncation { len: 73 } (matches bcrypt 0.19.3!)
+    assert (try non_truncating_hash_with_salt(x72, 4u32, zero_salt))
+        == .Err(.Truncation { len: 73u64 })
+    assert (try non_truncating_hash_with_salt_bytes(x72, 4u32, zero_salt))
+        == .Err(.Truncation { len: 73u64 })
+    let out: [u8; 60] = [0u8; 60]
+    assert (try non_truncating_hash_with_salt_into(x72, 4u32, zero_salt, .TwoB, mut out))
+        == .Err(.Truncation { len: 73u64 })
+    assert (try non_truncating_verify(x100, hash_x100))
+        == .Err(.Truncation { len: 101u64 })
+    assert (try non_truncating_verify_bytes(x100, hash_x100))
+        == .Err(.Truncation { len: 101u64 })
+}
+
+test "embedded_nul_bytes_distinct_and_all_nul_quirk" {
+    let salt: [u8; 16] = [
+        0x11u8, 0x22u8, 0x33u8, 0x44u8, 0x55u8, 0x66u8, 0x77u8, 0x88u8,
+        0x99u8, 0xaau8, 0xbbu8, 0xccu8, 0xddu8, 0xeeu8, 0xffu8, 0x01u8,
+    ]
+    let p0: [u8; 1] = [0x00u8]
+    let p1: [u8; 9] = [0x70u8, 0x61u8, 0x73u8, 0x73u8, 0x77u8, 0x30u8, 0x72u8, 0x64u8, 0x00u8] // "passw0rd\0"
+    let p2: [u8; 18] = [
+        0x70u8, 0x61u8, 0x73u8, 0x73u8, 0x77u8, 0x6fu8, 0x72u8, 0x64u8, 0x00u8,
+        0x77u8, 0x69u8, 0x74u8, 0x68u8, 0x20u8, 0x74u8, 0x61u8, 0x69u8, 0x6cu8,
+    ] // "password\0with tail"
+    let p3: [u8; 9] = [0x00u8, 0x70u8, 0x61u8, 0x73u8, 0x73u8, 0x77u8, 0x30u8, 0x72u8, 0x64u8] // "\0passw0rd"
+    let p4: [u8; 1] = [0x61u8] // "a"
+    let p5: [u8; 2] = [0x61u8, 0x00u8] // "a\0"
+    let p6: [u8; 4] = [0x61u8, 0x00u8, 0x62u8, 0x00u8] // "a\0b\0"
+
+    let h0: [u8; 60] = hash_with_salt_bytes(p0, 4u32, salt)?
+    let h1: [u8; 60] = hash_with_salt_bytes(p1, 4u32, salt)?
+    let h2: [u8; 60] = hash_with_salt_bytes(p2, 4u32, salt)?
+    let h3: [u8; 60] = hash_with_salt_bytes(p3, 4u32, salt)?
+    let h4: [u8; 60] = hash_with_salt_bytes(p4, 4u32, salt)?
+    let h5: [u8; 60] = hash_with_salt_bytes(p5, 4u32, salt)?
+    let h6: [u8; 60] = hash_with_salt_bytes(p6, 4u32, salt)?
+
+    // All 7 hashes must be pairwise distinct (matches upstream `allow_null_bytes`)
+    assert !(bytes_eq(h0, h1)) && !(bytes_eq(h0, h2)) && !(bytes_eq(h0, h3))
+    assert !(bytes_eq(h0, h4)) && !(bytes_eq(h0, h5)) && !(bytes_eq(h0, h6))
+    assert !(bytes_eq(h1, h2)) && !(bytes_eq(h1, h3)) && !(bytes_eq(h4, h5)) && !(bytes_eq(h5, h6))
+    assert verify_bytes(p1, h1)?
+    assert !(verify_bytes(p3, h1)?)
+    assert verify_bytes(p4, h4)?
+    assert !(verify_bytes(p5, h4)?)
+    assert verify_bytes(p5, h5)?
+    assert !(verify_bytes(p6, h5)?)
+
+    // Quirk of Eksblowfish: passwords of only NUL bytes of any length hash identically
+    let nulls8: [u8; 8] = [0u8; 8]
+    assert verify_bytes(nulls8, h0)?
+    assert verify_bytes("", h0)?
+}
+
+// ---------------------------------------------------------------------------
+// 5. Invalid Cost, Malformed MCF & Regression #62 Non-ASCII Rejection
+// ---------------------------------------------------------------------------
+
+test "rejects_invalid_costs_and_malformed_mcf_hashes" {
+    let salt: [u8; 16] = [0u8; 16]
+    assert (try hash_with_salt("pw", 0u32, salt)) == .Err(.CostNotAllowed { cost: 0u32 })
+    assert (try hash_with_salt("pw", 3u32, salt)) == .Err(.CostNotAllowed { cost: 3u32 })
+    assert (try hash_with_salt("pw", 32u32, salt)) == .Err(.CostNotAllowed { cost: 32u32 })
+    assert (try hash_with_salt("pw", 99u32, salt)) == .Err(.CostNotAllowed { cost: 99u32 })
+
+    // Valid MCF syntax with out-of-range cost parses via HashParts.from_str, rejected by verify
+    let low_cost_hash: str = r"$2b$03$......................21jzCB1r6pN6rp5O2Ev0ejjTAboskKm"
+    let low_parts: HashParts = HashParts.from_str(low_cost_hash)?
+    assert low_parts.get_cost() == 3u32
+    assert (try verify("hunter2", low_cost_hash)) == .Err(.CostNotAllowed { cost: 3u32 })
+
+    let high_cost_hash: str = r"$2b$32$......................21jzCB1r6pN6rp5O2Ev0ejjTAboskKm"
+    assert (try verify("hunter2", high_cost_hash)) == .Err(.CostNotAllowed { cost: 32u32 })
+
+    // Wrong length (57 / 61 / 66 bytes)
+    assert (try HashParts.from_str(r"$2y$12$L6Bc/AlTQHyd9lGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"))
+        == .Err(.InvalidHash { kind: .Length })
+    assert (try HashParts.from_str(r"$2y$-12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"))
+        == .Err(.InvalidHash { kind: .Length })
+    assert (try verify("pw", r"$2a$04$n4Uy0eSnMfvnESYL.bLwuuj0U/ETSsoTpRT9GVk$5bektyVVa5xnIerererereri"))
+        == .Err(.InvalidHash { kind: .Length })
+
+    // Bad delimiters
+    assert (try HashParts.from_str(r"!2y$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"))
+        == .Err(.InvalidHash { kind: .Delimiter })
+
+    // Unknown prefix
+    assert (try HashParts.from_str(r"$2c$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"))
+        == .Err(.InvalidHash { kind: .Prefix })
+    assert (try HashParts.from_str(r"$1a$12$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"))
+        == .Err(.InvalidHash { kind: .Prefix })
+
+    // Non-numeric cost
+    assert (try HashParts.from_str(r"$2a$ab$L6Bc/AlTQHyd9liGgGEZyOFLPHNgyxeEPfgYfBCVxJ7JIlwxyVU3u"))
+        == .Err(.InvalidHash { kind: .Cost })
+
+    // Extra '$' inside digest -> invalid Base64 (60 B) or wrong length (61 B)
+    assert (try HashParts.from_str(r"$2a$04$n4Uy0eSnMfvnESYL.bLwuuj0U/ETSsoTpRT9GVk$5bektyVVa5xnIi"))
+        == .Err(.InvalidHash { kind: .Length })
+    assert (try HashParts.from_str(r"$2a$04$n4Uy0eSnMfvnESYL.bLwuuj0U/ETSsoTpRT9GVk$bektyVVa5xnIi"))
+        == .Err(.InvalidHash { kind: .HashBase64 })
+
+    // Upstream regression #62: 60-byte UTF-8 hash with multi-byte '£' (0xC2 0xA3) at byte 22
+    let utf8_60: str = r"$2b$04$aaaaaaaaaaaaaaaaaaaaa£aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    assert utf8_60.len() == 60u64
+    assert (try HashParts.from_str(utf8_60)) == .Err(.InvalidHash { kind: .NonAscii })
+    assert (try verify("password", utf8_60)) == .Err(.InvalidHash { kind: .NonAscii })
+
+    let boundary_bad: str = r"2a$$$0$OOOOOOOOOOOOOOOOOOOOO£OOOOOOOOOOOOOOOOOOOOOOOOOOOOOO"
+    assert (try verify("", boundary_bad)).is_err()
+
+    // Non-canonical Base64 trailing bits rejected (base64 0.23 NO_PAD strictness):
+    // 22nd salt char 'A' has index 2 -> low 4 bits = 0b0010 != 0
+    let bad_salt_tail: str = r"$2b$04$.....................A21jzCB1r6pN6rp5O2Ev0ejjTAboskKm"
+    assert (try HashParts.from_str(bad_salt_tail)) == .Err(.InvalidHash { kind: .SaltBase64 })
+    // 31st digest char 'A' has index 2 -> low 2 bits = 0b10 != 0
+    let bad_hash_tail: str = r"$2b$04$......................21jzCB1r6pN6rp5O2Ev0ejjTAboskKA"
+    assert (try HashParts.from_str(bad_hash_tail)) == .Err(.InvalidHash { kind: .HashBase64 })
+}
+
+// ---------------------------------------------------------------------------
+// 6. OpenBSD Bcrypt Base64 Codec & BlowfishState Direct API Tests
+// ---------------------------------------------------------------------------
+
+test "bcrypt_base64_codec_edge_cases" {
+    let empty: [u8; 0] = []
+    assert base64_encode(empty) == ""
+    assert base64_decode("")?.is_empty()
+
+    let b1: [u8; 1] = [0x00u8]
+    assert base64_encode(b1) == ".."
+    let d1: Vec<u8> = base64_decode("..")?
+    assert d1.len() == 1u64 && d1[0u64] == 0x00u8
+
+    let b2: [u8; 2] = [0xffu8, 0xffu8]
+    assert base64_encode(b2) == "996"
+    let d2: Vec<u8> = base64_decode("996")?
+    assert d2.len() == 2u64 && d2[0u64] == 0xffu8 && d2[1u64] == 0xffu8
+
+    let b3: [u8; 3] = [0x00u8, 0x01u8, 0x02u8]
+    let e3: str = base64_encode(b3)
+    assert e3.len() == 4u64
+    let d3: Vec<u8> = base64_decode(e3)?
+    assert bytes_eq(d3, b3)
+
+    // Invalid Base64 length mod 4 == 1
+    assert (try base64_decode("A")) == .Err(.InvalidHash { kind: .Length })
+    assert (try base64_decode("ABCDE")) == .Err(.InvalidHash { kind: .Length })
+
+    // Standard Base64 '+' and '=' are NOT in the OpenBSD bcrypt alphabet
+    assert (try base64_decode("++==")).is_err()
+}
+
+test "blowfish_state_direct_methods_match_bcrypt_raw" {
+    let pw: [u8; 2] = [0x61u8, 0x00u8]
+    let salt: [u8; 16] = [
+        0xa3u8, 0x61u8, 0x2du8, 0x8cu8, 0x9au8, 0x37u8, 0xdau8, 0xc2u8,
+        0xf9u8, 0x9du8, 0x94u8, 0xdau8, 0x03u8, 0xbdu8, 0x45u8, 0x21u8,
+    ]
+    let st: BlowfishState = BlowfishState.init_state()
+    st.eks_expand_key(salt, pw)?
+    let r: u64 = 0u64
+    while r < 16u64 {
+        st.expand_key(pw)?
+        st.expand_key(salt)?
+        r += 1u64
+    }
+    let l: u32 = 0x4f72_7068u32
+    let rr: u32 = 0x6561_6e42u32
+    let step: u64 = 0u64
+    while step < 64u64 {
+        let (nl, nr) = st.encrypt_block(l, rr)
+        l = nl
+        rr = nr
+        step += 1u64
+    }
+    st.volatile_zero()
+
+    let raw: [u8; 24] = bcrypt(4u32, salt, pw)?
+    let exp_l: u32 = (raw[0u64].to_u32() << 24u32)
+        | (raw[1u64].to_u32() << 16u32)
+        | (raw[2u64].to_u32() << 8u32)
+        | raw[3u64].to_u32()
+    let exp_r: u32 = (raw[4u64].to_u32() << 24u32)
+        | (raw[5u64].to_u32() << 16u32)
+        | (raw[6u64].to_u32() << 8u32)
+        | raw[7u64].to_u32()
+    assert l == exp_l && rr == exp_r
+}

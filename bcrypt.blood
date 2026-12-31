@@ -1,0 +1,347 @@
+/// High-level `bcrypt 0.19.3` password hashing, MCF parsing/formatting (`HashParts`), and
+/// constant-time verification API (`caps: []`, `0 unsafe`, zero heap allocations on hot paths).
+namespace bcrypt
+
+// ---------------------------------------------------------------------------
+// HashParts (Parsed / Computed Bcrypt Hash Components)
+// ---------------------------------------------------------------------------
+
+/// Components of a bcrypt Modular Crypt Format (MCF) hash (`$2b$12$<22-char salt><31-char hash>`).
+@derive(Copy)
+pub struct HashParts {
+    /// MCF version prefix (`TwoA`, `TwoB`, `TwoX`, or `TwoY`; defaults to `TwoB` on new hashes).
+    pub version: Version,
+    /// Logarithmic cost factor (`4..=31` for valid hashes; parsed `00..=99` in `from_str`).
+    pub cost: u32,
+    /// Raw 16-byte salt.
+    pub salt: [u8; 16],
+    /// Raw 23-byte digest (first 23 bytes of the 24-byte Eksblowfish output).
+    pub hash: [u8; 23],
+}
+
+impl std.Eq for HashParts {
+    fn eq(a: Self, b: Self) -> bool {
+        let salt_eq: bool = std.crypto.ct_eq_fixed(a.salt, b.salt)
+        let hash_eq: bool = std.crypto.ct_eq_fixed(a.hash, b.hash)
+        a.version == b.version && a.cost == b.cost && salt_eq && hash_eq
+    }
+}
+
+impl std.Show for HashParts {
+    fn show(hp: Self, mut s: str) {
+        let arr: [u8; 60] = format_mcf_array(hp.cost, hp.salt, hp.hash, hp.version)
+        let i: u64 = 0u64
+        while i < MCF_HASH_LEN {
+            s.push_byte(arr[i] & 0x7fu8)
+            i += 1u64
+        }
+    }
+}
+
+/// Formats `HashParts` into a fixed 60-byte ASCII stack buffer for `version` (0 heap allocations).
+priv fn format_mcf_array(cost: u32, salt: [u8; 16], hash: [u8; 23], version: Version) -> [u8; 60] {
+    let out: [u8; 60] = [0u8; 60]
+    let vbytes: [u8; 2] = version.as_bytes()
+    out[0u64] = 0x24u8 // '$'
+    out[1u64] = vbytes[0u64]
+    out[2u64] = vbytes[1u64]
+    out[3u64] = 0x24u8 // '$'
+    let tens: u32 = (cost / 10u32) % 10u32
+    let ones: u32 = cost % 10u32
+    out[4u64] = (0x30u32 + tens).to_u8()
+    out[5u64] = (0x30u32 + ones).to_u8()
+    out[6u64] = 0x24u8 // '$'
+
+    let _ = base64_encode_at(salt, mut out, 7u64)
+    let _ = base64_encode_at(hash, mut out, 29u64)
+    out
+}
+
+/// Returns the MCF version prefix (`TwoA`, `TwoB`, `TwoX`, or `TwoY`).
+pub fn HashParts.get_version(hp: HashParts) -> Version {
+    hp.version
+}
+
+/// Returns the logarithmic cost factor.
+pub fn HashParts.get_cost(hp: HashParts) -> u32 {
+    hp.cost
+}
+
+/// Returns the 22-character OpenBSD bcrypt Base64-encoded salt string.
+pub fn HashParts.get_salt(hp: HashParts) -> str {
+    encode_salt(hp.salt)
+}
+
+/// Returns the raw 16-byte salt.
+pub fn HashParts.get_salt_raw(hp: HashParts) -> [u8; 16] {
+    hp.salt
+}
+
+/// Returns the 31-character OpenBSD bcrypt Base64-encoded digest string.
+pub fn HashParts.get_hash(hp: HashParts) -> str {
+    encode_hash(hp.hash)
+}
+
+/// Returns the raw 23-byte digest.
+pub fn HashParts.get_hash_raw(hp: HashParts) -> [u8; 23] {
+    hp.hash
+}
+
+/// Formats the 60-byte bcrypt MCF string into caller-provided `out` for `version`
+/// without allocating. Returns `60`.
+pub fn HashParts.write_for_version(
+    hp: HashParts,
+    version: Version,
+    mut out: [u8],
+) -> u64 fails { BcryptError } {
+    if out.len() < MCF_HASH_LEN {
+        fail .BufferTooSmall { needed: MCF_HASH_LEN, got: out.len() }
+    }
+    let arr: [u8; 60] = format_mcf_array(hp.cost, hp.salt, hp.hash, version)
+    let i: u64 = 0u64
+    while i < MCF_HASH_LEN {
+        out[i] = arr[i]
+        i += 1u64
+    }
+    MCF_HASH_LEN
+}
+
+/// Formats the 60-byte bcrypt MCF string as a fixed-size stack byte array for `version`.
+pub fn HashParts.to_bytes_for_version(hp: HashParts, version: Version) -> [u8; 60] {
+    format_mcf_array(hp.cost, hp.salt, hp.hash, version)
+}
+
+/// Formats the 60-byte bcrypt MCF string as a fixed-size stack byte array using version `2b`
+/// (matching `bcrypt 0.19.3`'s `hash_with_salt_bytes`).
+pub fn HashParts.to_bytes(hp: HashParts) -> [u8; 60] {
+    format_mcf_array(hp.cost, hp.salt, hp.hash, .TwoB)
+}
+
+/// Formats the bcrypt MCF string as an owned `str` for the requested `version`.
+pub fn HashParts.format_for_version(hp: HashParts, version: Version) -> str {
+    let arr: [u8; 60] = format_mcf_array(hp.cost, hp.salt, hp.hash, version)
+    std.text.from_utf8_slice(arr) ?? ""
+}
+
+/// Formats the bcrypt MCF string as an owned `str` using this `HashParts`'s `version`
+/// (`$2b$` for freshly hashed passwords; preserves the parsed prefix after `from_str`).
+pub fn HashParts.to_string(hp: HashParts) -> str {
+    hp.format_for_version(hp.version)
+}
+
+/// Parses a 60-byte ASCII bcrypt MCF string from a byte slice (zero heap allocations).
+pub fn HashParts.from_bytes(bytes: [u8]) -> HashParts fails { BcryptError } {
+    if bytes.len() != MCF_HASH_LEN {
+        fail .InvalidHash { kind: .Length }
+    }
+    // Reject any non-ASCII byte up front (matches `bcrypt 0.19.3` regression #62).
+    let i: u64 = 0u64
+    while i < MCF_HASH_LEN {
+        if bytes[i] >= 0x80u8 {
+            fail .InvalidHash { kind: .NonAscii }
+        }
+        i += 1u64
+    }
+    if bytes[0u64] != 0x24u8 || bytes[3u64] != 0x24u8 || bytes[6u64] != 0x24u8 {
+        fail .InvalidHash { kind: .Delimiter }
+    }
+
+    let version: Version = Version.from_bytes(bytes[1u64..3u64])?
+
+    let d0: u8 = bytes[4u64]
+    let d1: u8 = bytes[5u64]
+    if d0 < 0x30u8 || d0 > 0x39u8 || d1 < 0x30u8 || d1 > 0x39u8 {
+        fail .InvalidHash { kind: .Cost }
+    }
+    let cost: u32 = ((d0 - 0x30u8).to_u32() * 10u32) + (d1 - 0x30u8).to_u32()
+
+    let salt: [u8; 16] = decode_salt_bytes(bytes[7u64..29u64])?
+    let hash: [u8; 23] = decode_hash_bytes(bytes[29u64..60u64])?
+
+    HashParts {
+        version: version,
+        cost: cost,
+        salt: salt,
+        hash: hash,
+    }
+}
+
+/// Parses a 60-character ASCII bcrypt MCF string into `HashParts`.
+pub fn HashParts.from_str(s: str) -> HashParts fails { BcryptError } {
+    HashParts.from_bytes(s)?
+}
+
+/// Parses a 60-character bcrypt MCF string into `HashParts` (alias for `HashParts.from_str`).
+pub fn split_hash(hash_str: str) -> HashParts fails { BcryptError } {
+    HashParts.from_bytes(hash_str)?
+}
+
+/// Parses a 60-byte bcrypt MCF buffer into `HashParts` (zero heap allocations).
+pub fn split_hash_bytes(hash_bytes: [u8]) -> HashParts fails { BcryptError } {
+    HashParts.from_bytes(hash_bytes)?
+}
+
+// ---------------------------------------------------------------------------
+// Core Password Hashing & Verification (`bcrypt 0.19.3` Semantics)
+// ---------------------------------------------------------------------------
+
+/// Internal hashing core matching `bcrypt 0.19.3`'s `_hash_password`:
+/// - Validates `MIN_COST <= cost <= MAX_COST` (`4..=31`).
+/// - When `err_on_truncation` is true and `password.len() >= 72`, fails with
+///   `BcryptError.Truncation { len: password.len() + 1 }` (including NUL terminator).
+/// - Truncates to at most 72 bytes, appending a trailing `\0` whenever `password.len() < 72`
+///   (and omitting the trailing `\0` when `password.len() >= 72`, matching OpenBSD `$2b$`
+///   and `bcrypt 0.19.3`).
+/// - Preserves any embedded `\0` bytes inside the password slice.
+/// - Scrubs the temporary 72-byte password buffer with `std.mem.volatile_zero`.
+priv fn hash_password_core(
+    password: [u8],
+    cost: u32,
+    salt: [u8; 16],
+    version: Version,
+    err_on_truncation: bool,
+) -> HashParts fails { BcryptError } {
+    if cost < MIN_COST || cost > MAX_COST {
+        fail .CostNotAllowed { cost: cost }
+    }
+    let pw_len: u64 = password.len()
+    if err_on_truncation && pw_len >= MAX_PASSWORD_LEN {
+        fail .Truncation { len: pw_len + 1u64 }
+    }
+
+    let copy_len: u64 = if pw_len < MAX_PASSWORD_LEN { pw_len } else { MAX_PASSWORD_LEN }
+    let pass: [u8; 72] = [0u8; 72]
+    let i: u64 = 0u64
+    while i < copy_len {
+        pass[i] = password[i]
+        i += 1u64
+    }
+    let used: u64 = if copy_len + 1u64 < MAX_PASSWORD_LEN {
+        copy_len + 1u64
+    } else {
+        MAX_PASSWORD_LEN
+    }
+
+    let raw: [u8; 24] = [0u8; 24]
+    let res: Result<(), BcryptError> = try bcrypt_raw(cost, salt, pass[0u64..used], mut raw)
+    std.mem.volatile_zero(mut pass)
+    res?
+
+    let digest: [u8; 23] = [0u8; 23]
+    let j: u64 = 0u64
+    while j < HASH_SIZE {
+        digest[j] = raw[j]
+        j += 1u64
+    }
+    std.mem.volatile_zero(mut raw)
+
+    HashParts {
+        version: version,
+        cost: cost,
+        salt: salt,
+        hash: digest,
+    }
+}
+
+/// Hashes `password` with `cost` (`4..=31`) and caller-supplied 16-byte `salt`, returning
+/// `HashParts` (defaults to `Version.TwoB`; truncates passwords longer than 72 bytes).
+pub fn hash_with_salt(password: [u8], cost: u32, salt: [u8; 16]) -> HashParts fails { BcryptError } {
+    hash_password_core(password, cost, salt, .TwoB, false)?
+}
+
+/// Hashes `password` with `cost` (`4..=31`) and `salt`, returning a 60-byte `$2b$` ASCII array
+/// with zero heap allocations (matches `bcrypt 0.19.3`'s `hash_with_salt_bytes`).
+pub fn hash_with_salt_bytes(
+    password: [u8],
+    cost: u32,
+    salt: [u8; 16],
+) -> [u8; 60] fails { BcryptError } {
+    let parts: HashParts = hash_password_core(password, cost, salt, .TwoB, false)?
+    parts.to_bytes()
+}
+
+/// Hashes `password` with `cost` (`4..=31`) and `salt`, writing the 60-byte MCF hash for
+/// `version` directly into `out` with zero heap allocations. Returns `60`.
+pub fn hash_with_salt_into(
+    password: [u8],
+    cost: u32,
+    salt: [u8; 16],
+    version: Version,
+    mut out: [u8],
+) -> u64 fails { BcryptError } {
+    if out.len() < MCF_HASH_LEN {
+        fail .BufferTooSmall { needed: MCF_HASH_LEN, got: out.len() }
+    }
+    let parts: HashParts = hash_password_core(password, cost, salt, version, false)?
+    parts.write_for_version(version, mut out)?
+}
+
+/// Non-truncating variant of `hash_with_salt`: fails with `BcryptError.Truncation` if
+/// `password.len() >= 72`.
+pub fn non_truncating_hash_with_salt(
+    password: [u8],
+    cost: u32,
+    salt: [u8; 16],
+) -> HashParts fails { BcryptError } {
+    hash_password_core(password, cost, salt, .TwoB, true)?
+}
+
+/// Non-truncating variant of `hash_with_salt_bytes` (zero heap allocations).
+pub fn non_truncating_hash_with_salt_bytes(
+    password: [u8],
+    cost: u32,
+    salt: [u8; 16],
+) -> [u8; 60] fails { BcryptError } {
+    let parts: HashParts = hash_password_core(password, cost, salt, .TwoB, true)?
+    parts.to_bytes()
+}
+
+/// Non-truncating variant of `hash_with_salt_into` (zero heap allocations).
+pub fn non_truncating_hash_with_salt_into(
+    password: [u8],
+    cost: u32,
+    salt: [u8; 16],
+    version: Version,
+    mut out: [u8],
+) -> u64 fails { BcryptError } {
+    if out.len() < MCF_HASH_LEN {
+        fail .BufferTooSmall { needed: MCF_HASH_LEN, got: out.len() }
+    }
+    let parts: HashParts = hash_password_core(password, cost, salt, version, true)?
+    parts.write_for_version(version, mut out)?
+}
+
+/// Internal constant-time verification core (`std.crypto.ct_eq_fixed` on 23-byte digest).
+priv fn verify_core(
+    password: [u8],
+    hash_bytes: [u8],
+    err_on_truncation: bool,
+) -> bool fails { BcryptError } {
+    let parts: HashParts = HashParts.from_bytes(hash_bytes)?
+    let generated: HashParts =
+        hash_password_core(password, parts.cost, parts.salt, parts.version, err_on_truncation)?
+    std.crypto.ct_eq_fixed(parts.hash, generated.hash)
+}
+
+/// Verifies `password` against an MCF bcrypt `hash_bytes` slice in constant time
+/// (zero heap allocations).
+pub fn verify_bytes(password: [u8], hash_bytes: [u8]) -> bool fails { BcryptError } {
+    verify_core(password, hash_bytes, false)?
+}
+
+/// Verifies `password` against an MCF bcrypt `hash_str` in constant time.
+pub fn verify(password: [u8], hash_str: str) -> bool fails { BcryptError } {
+    verify_core(password, hash_str, false)?
+}
+
+/// Non-truncating constant-time verification against `hash_bytes` (zero heap allocations).
+/// Fails with `BcryptError.Truncation` if `password.len() >= 72`.
+pub fn non_truncating_verify_bytes(password: [u8], hash_bytes: [u8]) -> bool fails { BcryptError } {
+    verify_core(password, hash_bytes, true)?
+}
+
+/// Non-truncating constant-time verification against `hash_str`.
+/// Fails with `BcryptError.Truncation` if `password.len() >= 72`.
+pub fn non_truncating_verify(password: [u8], hash_str: str) -> bool fails { BcryptError } {
+    verify_core(password, hash_str, true)?
+}
