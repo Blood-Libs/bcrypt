@@ -1,0 +1,26 @@
+# bcrypt (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep OpenBSD Blowfish / Eksblowfish bcrypt ($2b$/$2a$/$2y$/$2x$) password hashing & constant-time verify: unrolled Feistel, volatile zeroing, @budget(max_heap_allocs: 0) & bcrypt 0.19.3 parity
+
+- Version: v0.1.0
+- Package name: bcrypt
+- Install: `blood pkg add github:Blood-Libs/bcrypt@v0.1.0`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/bcrypt
+- Docs: https://blood-libs.github.io/bcrypt/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 16.45 ms vs Rust 19.35 ms (1.18x Rust/Blood)
+- WASM32: Blood 19.42 ms vs Rust 22.07 ms
+- Native ELF: Blood 165.0 KiB vs Rust 320.6 KiB (-49%)
+- Peak RSS: Blood 1664 KiB vs Rust 1924 KiB (-14%)
+
+## Modules (5 source files, 2052 LOC, 26 pub fn)
+- `base64.blood` (260 LOC, 12 pub fn, 1 pub types)
+- `bcrypt.blood` (347 LOC, 12 pub fn, 1 pub types)
+- `blowfish.blood` (441 LOC, 2 pub fn, 1 pub types)
+- `error.blood` (134 LOC, 0 pub fn, 13 pub types)
+- `tables.blood` (194 LOC, 0 pub fn, 0 pub types)
